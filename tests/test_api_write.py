@@ -4585,7 +4585,7 @@ async def test_saved_label_migration_failure_preserves_schema_event(
     await ds_write.invoke_startup()
     await ds_write.set_label_column("data", "docs", "title")
 
-    async def fail_migration(*args):
+    async def fail_migration(*args, **kwargs):
         raise RuntimeError("simulated metadata write failure")
 
     monkeypatch.setattr(ds_write, "_rename_saved_label", fail_migration)
@@ -4659,13 +4659,23 @@ async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
     first_started = asyncio.Event()
     release_first = asyncio.Event()
 
-    async def paused_migration(database, table, new_table, rename):
+    async def paused_migration(database, table, new_table, rename, **kwargs):
         if table == "docs":
             first_started.set()
             await release_first.wait()
-        await migrate(database, table, new_table, rename)
+        return await migrate(database, table, new_table, rename, **kwargs)
 
     monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
+    lock = ds_write._label_schema_lock("data")
+    original_acquire = lock.acquire
+    second_waiting = asyncio.Event()
+
+    async def observe_acquire():
+        if lock.locked():
+            second_waiting.set()
+        return await original_acquire()
+
+    monkeypatch.setattr(lock, "acquire", observe_acquire)
 
     async def rename(table, destination):
         return await ds_write.client.post(
@@ -4679,7 +4689,8 @@ async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
     try:
         await asyncio.wait_for(first_started.wait(), timeout=10)
         second = asyncio.create_task(rename("documents", "articles"))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(second_waiting.wait(), timeout=10)
+        assert "articles" not in await ds_write.get_database("data").table_names()
     finally:
         release_first.set()
         response = await first
@@ -4699,10 +4710,10 @@ async def test_cancelled_rename_finishes_saved_label_migration(ds_write, monkeyp
     migration_started = asyncio.Event()
     release_migration = asyncio.Event()
 
-    async def paused_migration(*args):
+    async def paused_migration(*args, **kwargs):
         migration_started.set()
         await release_migration.wait()
-        await migrate(*args)
+        return await migrate(*args, **kwargs)
 
     monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
     request = asyncio.create_task(
@@ -4724,3 +4735,66 @@ async def test_cancelled_rename_finishes_saved_label_migration(ds_write, monkeyp
     assert await ds_write.get_label_column("data", "documents") == "title"
     assert last_event(ds_write).name == "alter-table"
     assert last_event(ds_write).table == "documents"
+
+
+async def test_saved_label_cancelled_before_lock_admission(ds_write):
+    await ds_write.invoke_startup()
+    lock = ds_write._label_schema_lock("data")
+    called = False
+    started = asyncio.Event()
+
+    async def operation(events):
+        nonlocal called
+        called = True
+
+    async def request():
+        started.set()
+        await ds_write._finish_label_schema_operation("data", operation)
+
+    async with lock:
+        task = asyncio.create_task(request())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not called
+
+
+async def test_saved_label_event_delivery_runs_outside_lock(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    delivered = []
+
+    async def listener(event):
+        assert not ds_write._label_schema_lock("data").locked()
+        delivered.append(event)
+        await ds_write.set_label_column("data", "docs", "title")
+        raise RuntimeError("simulated listener failure")
+
+    monkeypatch.setattr(ds_write, "track_event", listener)
+
+    async def operation(events):
+        events.append("test event")
+        return "committed"
+
+    result = await asyncio.wait_for(
+        ds_write._finish_label_schema_operation("data", operation), timeout=10
+    )
+    assert result == "committed"
+    assert delivered == ["test event"]
+    assert await ds_write.get_label_column("data", "docs") == "title"
+
+
+async def test_saved_label_unrepresentable_rename_warns(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "new{title"}}
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
