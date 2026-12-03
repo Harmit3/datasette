@@ -4794,6 +4794,7 @@ async def test_saved_label_event_delivery_runs_outside_lock(ds_write, monkeypatc
     assert await ds_write.get_label_column("data", "documents") == "age"
     assert last_event(ds_write).name == "alter-table"
 
+
 async def test_saved_label_unrepresentable_rename_warns(ds_write):
     await ds_write.invoke_startup()
     await ds_write.set_label_column("data", "docs", "{title}: {age}")
