@@ -4703,7 +4703,10 @@ async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
     assert await ds_write.get_label_column("data", "articles") == "title"
 
 
-async def test_cancelled_rename_finishes_saved_label_migration(ds_write, monkeypatch):
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancelled_rename_finishes_saved_label_migration(
+    ds_write, monkeypatch, cancel_count
+):
     await ds_write.invoke_startup()
     await ds_write.set_label_column("data", "docs", "title")
     migrate = ds_write._rename_saved_label
@@ -4725,8 +4728,10 @@ async def test_cancelled_rename_finishes_saved_label_migration(ds_write, monkeyp
     )
     try:
         await asyncio.wait_for(migration_started.wait(), timeout=10)
-        request.cancel()
-        await asyncio.sleep(0)
+        for _ in range(cancel_count):
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done()
     finally:
         release_migration.set()
         with pytest.raises(asyncio.CancelledError):
@@ -4765,27 +4770,31 @@ async def test_saved_label_cancelled_before_lock_admission(ds_write):
 
 async def test_saved_label_event_delivery_runs_outside_lock(ds_write, monkeypatch):
     await ds_write.invoke_startup()
-    delivered = []
+    await ds_write.set_label_column("data", "docs", "title")
+    original_track_event = ds_write.track_event
+    observed = []
 
     async def listener(event):
-        assert not ds_write._label_schema_lock("data").locked()
-        delivered.append(event)
-        await ds_write.set_label_column("data", "docs", "title")
-        raise RuntimeError("simulated listener failure")
+        if isinstance(event, RenameTableEvent):
+            locked = ds_write._label_schema_lock("data").locked()
+            saved = await ds_write.get_label_column("data", "documents")
+            observed.append((locked, saved))
+            if not locked:
+                await ds_write.set_label_column("data", "documents", "age")
+            raise RuntimeError("simulated listener failure")
+        await original_track_event(event)
 
     monkeypatch.setattr(ds_write, "track_event", listener)
-
-    async def operation(events):
-        events.append("test event")
-        return "committed"
-
-    result = await asyncio.wait_for(
-        ds_write._finish_label_schema_operation("data", operation), timeout=10
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
     )
-    assert result == "committed"
-    assert delivered == ["test event"]
-    assert await ds_write.get_label_column("data", "docs") == "title"
-
+    assert response.status_code == 200, response.text
+    assert observed == [(False, "title")]
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") == "age"
+    assert last_event(ds_write).name == "alter-table"
 
 async def test_saved_label_unrepresentable_rename_warns(ds_write):
     await ds_write.invoke_startup()

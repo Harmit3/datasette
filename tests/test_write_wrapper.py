@@ -977,3 +977,56 @@ async def test_multiple_renames_in_one_write(ds_for_rename):
     assert len(rename_events) == 2
     names = {(e.old_table, e.new_table) for e in rename_events}
     assert names == {("alpha", "alpha2"), ("beta", "beta2")}
+
+
+@pytest.mark.parametrize("use_execute_write", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_deferred_write_wrapper_events(
+    ds_with_event_tracking, use_execute_write, fail
+):
+    ds = ds_with_event_tracking
+    db = ds.get_database("test")
+    events = []
+
+    class Plugin:
+        __name__ = "Plugin"
+
+        @staticmethod
+        @hookimpl
+        def write_wrapper(datasette, database, request, transaction):
+            def wrapper(conn, track_event):
+                track_event(DummyEvent(actor=None, message="before"))
+                yield
+                track_event(DummyEvent(actor=None, message="after"))
+                if fail:
+                    raise RuntimeError("rollback")
+
+            return wrapper
+
+    async def write():
+        sql = "create table deferred_events (id integer primary key)"
+        if use_execute_write:
+            await db.execute_write(sql, _deferred_events=events)
+        else:
+            await db.execute_write_fn(
+                lambda conn: conn.execute(sql), _deferred_events=events
+            )
+
+    pm.register(Plugin(), name="test_deferred_events")
+    try:
+        if fail:
+            with pytest.raises(RuntimeError, match="rollback"):
+                await write()
+            assert not events
+            assert not await db.table_exists("deferred_events")
+        else:
+            await write()
+            assert await db.table_exists("deferred_events")
+            assert [event.message for event in events] == ["before", "after"]
+        assert ds._tracked_events == []
+    finally:
+        pm.unregister(name="test_deferred_events")
+
+    if not fail:
+        await ds._dispatch_label_schema_events(events)
+        assert [event.message for event in ds._tracked_events] == ["before", "after"]
