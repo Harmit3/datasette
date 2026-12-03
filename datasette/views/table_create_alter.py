@@ -1827,7 +1827,8 @@ class TableAlterView(BaseView):
                 request, self.ds.urls.table(database_name, after_table_name)
             )
             table_api_url = self.ds.absolute_url(
-                request, self.ds.urls.table(database_name, after_table_name, format="json")
+                request,
+                self.ds.urls.table(database_name, after_table_name, format="json"),
             )
             details = {
                 "ok": True,
@@ -1851,7 +1852,9 @@ class TableAlterView(BaseView):
                 config = await self.ds.table_config(database_name, after_table_name)
                 details["m2m_config"] = m2m_config_kind(config)
                 details["created_tables"] = [
-                    name for created in m2m_created for name, _ in created.created_tables
+                    name
+                    for created in m2m_created
+                    for name, _ in created.created_tables
                 ]
                 details["dropped_tables"] = [junction for junction, _ in m2m_dropped]
                 details["m2m"] = {}
@@ -1861,13 +1864,14 @@ class TableAlterView(BaseView):
                             self.ds, request, db, after_table_name, created
                         )
                     )
+                dropped_pairs = zip(m2m_dropped, m2m_drops)
                 details["m2m_dropped"] = [
                     {
                         "junction": junction,
                         "row_count": row_count,
                         "relationships": names,
                     }
-                    for (junction, row_count), (_, _, names) in zip(m2m_dropped, m2m_drops)
+                    for (junction, row_count), (_, _, names) in dropped_pairs
                 ]
             return Response.json(details, status=200)
 
