@@ -4779,7 +4779,7 @@ async def test_saved_label_event_delivery_runs_outside_lock(ds_write, monkeypatc
             observed.append((locked, saved))
             if not locked:
                 await ds_write.set_label_column("data", "documents", "age")
-            raise RuntimeError("simulated listener failure")
+            raise TypeError("simulated listener failure")
         await original_track_event(event)
 
     monkeypatch.setattr(ds_write, "track_event", listener)
