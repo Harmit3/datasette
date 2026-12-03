@@ -1706,7 +1706,9 @@ class Datasette:
                     if sqlite_identifier_lower(value) in dropped_names:
                         raise LabelTemplateError("A saved label column was dropped")
                 by_name = {
-                    sqlite_identifier_lower(old): new for old, new in rename.items()
+                    sqlite_identifier_lower(old): new
+                    for old, new in rename.items()
+                    if new
                 }
                 renamed = tuple(
                     (

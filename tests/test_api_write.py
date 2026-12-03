@@ -4851,3 +4851,17 @@ async def test_saved_label_unrepresentable_rename_reusing_name(ds_write):
     assert response.status_code == 200, response.text
     assert "label_migration_warning" in response.json()
     assert await ds_write.get_label_column("data", "docs") is None
+
+
+async def test_saved_label_empty_rename_target(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    operations = [{"op": "rename_column", "args": {"name": "title", "to": ""}}]
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": operations},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" not in response.json()
+    assert await ds_write.get_label_column("data", "docs") == "{title}: {age}"
