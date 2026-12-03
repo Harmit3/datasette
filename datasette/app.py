@@ -1682,9 +1682,9 @@ class Datasette:
         _deferred_events=None,
     ) -> bool:
         """Follow a successful schema rename; return True if repair is needed."""
-        if not self.internal_db_created or (
-            table == new_table and not rename and not dropped
-        ):
+        if not self.internal_db_created:
+            return False
+        if table == new_table and not rename and not dropped:
             return False
         dropped_names = {sqlite_identifier_lower(name) for name in dropped}
 
@@ -1700,12 +1700,11 @@ class Datasette:
             needs_repair = False
             try:
                 parts = parse_label_spec(saved)
-                if any(
-                    kind == "column"
-                    and sqlite_identifier_lower(value) in dropped_names
-                    for kind, value in parts
-                ):
-                    raise LabelTemplateError("A saved label column was dropped")
+                for kind, value in parts:
+                    if kind != "column":
+                        continue
+                    if sqlite_identifier_lower(value) in dropped_names:
+                        raise LabelTemplateError("A saved label column was dropped")
                 by_name = {
                     sqlite_identifier_lower(old): new for old, new in rename.items()
                 }
