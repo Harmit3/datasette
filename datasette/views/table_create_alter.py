@@ -1773,6 +1773,7 @@ class TableAlterView(BaseView):
                     table_name,
                     after_table_name,
                     rename,
+                    dropped=dropped_names,
                     _deferred_events=events,
                 )
             except Exception:
@@ -1844,7 +1845,7 @@ class TableAlterView(BaseView):
             if label_migration_failed:
                 details["label_migration_warning"] = (
                     "The schema change succeeded but the saved label could not "
-                    "be migrated. Reapply the desired label using Set label column "
+                    "be migrated. Choose a valid label using Set label column "
                     "on the resulting table."
                 )
             if m2m_adds or m2m_drops:

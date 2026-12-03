@@ -4755,8 +4755,11 @@ async def test_saved_label_cancelled_before_lock_admission(ds_write):
         task = asyncio.create_task(request())
         await started.wait()
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        done, _ = await asyncio.wait({task}, timeout=5)
+    # Drain after releasing the lock, even when the admission guard regresses.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
+    assert task in done
     assert not called
 
 
@@ -4798,3 +4801,45 @@ async def test_saved_label_unrepresentable_rename_warns(ds_write):
     )
     assert response.status_code == 200, response.text
     assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None
+
+
+@pytest.mark.parametrize("rename_table", [False, True])
+async def test_saved_label_dropped_column_is_not_reused(ds_write, rename_table):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    operations = [
+        {"op": "drop_column", "args": {"name": "title"}},
+        {"op": "rename_column", "args": {"name": "score", "to": "title"}},
+    ]
+    new_table = "docs"
+    if rename_table:
+        new_table = "documents"
+        operations.append({"op": "rename_table", "args": {"to": new_table}})
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": operations},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", new_table) is None
+
+
+async def test_saved_label_unrepresentable_rename_reusing_name(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "new{title"}},
+                {"op": "rename_column", "args": {"name": "score", "to": "title"}},
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None

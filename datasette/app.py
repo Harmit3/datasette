@@ -1613,11 +1613,9 @@ class Datasette:
         except asyncio.CancelledError:
             while not task.done():
                 try:
-                    await asyncio.shield(task)
+                    await asyncio.wait({task})
                 except asyncio.CancelledError:
                     continue
-                except Exception:
-                    break
             if not task.cancelled() and task.exception() is not None:
                 logger.error(
                     "Label or schema operation failed after cancellation",
@@ -1680,11 +1678,15 @@ class Datasette:
         new_table: str,
         rename: dict[str, str],
         *,
+        dropped=(),
         _deferred_events=None,
     ) -> bool:
         """Follow a successful schema rename; return True if repair is needed."""
-        if not self.internal_db_created or (table == new_table and not rename):
+        if not self.internal_db_created or (
+            table == new_table and not rename and not dropped
+        ):
             return False
+        dropped_names = {sqlite_identifier_lower(name) for name in dropped}
 
         def migrate(conn):
             row = conn.execute(
@@ -1698,6 +1700,12 @@ class Datasette:
             needs_repair = False
             try:
                 parts = parse_label_spec(saved)
+                if any(
+                    kind == "column"
+                    and sqlite_identifier_lower(value) in dropped_names
+                    for kind, value in parts
+                ):
+                    raise LabelTemplateError("A saved label column was dropped")
                 by_name = {
                     sqlite_identifier_lower(old): new for old, new in rename.items()
                 }
@@ -1715,14 +1723,22 @@ class Datasette:
                 if renamed != parts:
                     candidate = TableLabel(parts=renamed, source="saved").spec
                     # Not every SQLite identifier is representable in a label.
-                    # Leave unrepresentable specs stale for normal fallback.
+                    # Do not keep a spec that might bind to a reused name.
                     if parse_label_spec(candidate) == renamed:
                         spec = candidate
                     else:
                         needs_repair = True
             except LabelTemplateError:
-                # Stale labels must not block an already committed rename.
                 needs_repair = True
+            if needs_repair:
+                # Remove only the source setting, not any existing destination
+                # setting. The table will use its configured or inferred label.
+                conn.execute(
+                    "DELETE FROM label_columns "
+                    "WHERE database_name = ? AND resource_name = ?",
+                    [database, table],
+                )
+                return True, True
             if table == new_table and saved == spec:
                 return False, needs_repair
             conn.execute(
