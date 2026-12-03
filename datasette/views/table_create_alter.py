@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import time
 import urllib.parse
@@ -58,6 +59,8 @@ from .m2m_schema import (
     m2m_dropped_events,
     relationship_metadata,
 )
+
+logger = logging.getLogger(__name__)
 
 CREATE_TABLE_COLUMN_TYPES = ["text", "integer", "float", "blob"]
 CREATE_TABLE_SQLITE_TYPES = {
@@ -1744,9 +1747,21 @@ class TableAlterView(BaseView):
             for operation in alter_request.operations
             if operation.op == "rename_column"
         }
-        await self.ds._rename_saved_label(
-            database_name, table_name, after_table_name, rename
-        )
+        label_migration_failed = False
+        try:
+            await self.ds._rename_saved_label(
+                database_name, table_name, after_table_name, rename
+            )
+        except Exception:
+            # The schema is already committed. Report that outcome and emit
+            # its events even if the independent metadata write fails.
+            label_migration_failed = True
+            logger.exception(
+                "Saved label migration failed for %r.%r -> %r",
+                database_name,
+                table_name,
+                after_table_name,
+            )
 
         if m2m_dropped:
             await m2m_dropped_events(self.ds, request, db, m2m_dropped)
@@ -1780,6 +1795,12 @@ class TableAlterView(BaseView):
             "before_schema": before_schema,
             "operations_applied": len(alter_request.operations),
         }
+        if label_migration_failed:
+            details["label_migration_warning"] = (
+                "The schema change succeeded but the saved label could not "
+                "be migrated. Reapply the desired label using Set label column "
+                "on the resulting table."
+            )
         if m2m_adds or m2m_drops:
             await m2m_created_events(self.ds, request, db, m2m_created)
             config = await self.ds.table_config(database_name, after_table_name)

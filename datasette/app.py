@@ -1623,8 +1623,22 @@ class Datasette:
             saved = spec = row[0]
             try:
                 parts = parse_label_spec(saved)
+                # SQLite identifiers fold ASCII letters, not all Unicode.
+                ascii_lower = str.maketrans(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+                )
+                by_name = {
+                    old.translate(ascii_lower): new for old, new in rename.items()
+                }
                 renamed = tuple(
-                    (kind, rename.get(value, value) if kind == "column" else value)
+                    (
+                        kind,
+                        (
+                            by_name.get(value.translate(ascii_lower), value)
+                            if kind == "column"
+                            else value
+                        ),
+                    )
                     for kind, value in parts
                 )
                 if renamed != parts:
@@ -1639,7 +1653,7 @@ class Datasette:
             if table == new_table and saved == spec:
                 return False
             conn.execute(
-                "UPDATE OR REPLACE label_columns "
+                "UPDATE label_columns "
                 "SET resource_name = ?, label_column = ? "
                 "WHERE database_name = ? AND resource_name = ?",
                 [new_table, spec, database, table],

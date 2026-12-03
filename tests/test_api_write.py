@@ -4566,3 +4566,57 @@ async def test_failed_alter_table_does_not_change_saved_label(ds_write):
     assert response.status_code == 400, response.text
     assert await ds_write.get_label_column("data", "docs") == "title"
     assert (await ds_write.get_database("data").table_label("docs")).spec == "title"
+
+
+async def test_saved_label_migration_matches_ascii_case(ds_write):
+    await ds_write.invoke_startup()
+    db = ds_write.get_database("data")
+    await ds_write.set_label_column("data", "docs", "{title}: {{TITLE}}")
+    await db.execute_write("ALTER TABLE docs RENAME COLUMN title TO headline")
+    await ds_write._rename_saved_label("data", "docs", "docs", {"TITLE": "headline"})
+    assert await ds_write.get_label_column("data", "docs") == "{headline}: {{TITLE}}"
+    assert (await db.table_label("docs")).source == "saved"
+
+
+async def test_saved_label_migration_failure_preserves_schema_event(
+    ds_write, monkeypatch
+):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+
+    async def fail_migration(*args):
+        raise RuntimeError("simulated metadata write failure")
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", fail_migration)
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["ok"] is True
+    assert response.json()["table"] == "documents"
+    assert "label_migration_warning" in response.json()
+    assert "documents" in await ds_write.get_database("data").table_names()
+    assert last_event(ds_write).name == "alter-table"
+    assert last_event(ds_write).table == "documents"
+
+
+async def test_saved_label_migration_does_not_replace_destination(ds_write):
+    await ds_write.invoke_startup()
+    db = ds_write.get_database("data")
+    await db.execute_write(
+        "create table documents (id integer primary key, age integer)"
+    )
+    await ds_write.set_label_column("data", "documents", "age")
+    await db.execute_write("drop table documents")
+    await ds_write.set_label_column("data", "docs", "title")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "documents") == "age"
+    assert await ds_write.get_label_column("data", "docs") == "title"
