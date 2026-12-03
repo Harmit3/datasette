@@ -4670,9 +4670,7 @@ async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
     async def rename(table, destination):
         return await ds_write.client.post(
             f"/data/{table}/-/alter",
-            json={
-                "operations": [{"op": "rename_table", "args": {"to": destination}}]
-            },
+            json={"operations": [{"op": "rename_table", "args": {"to": destination}}]},
             headers=_headers(write_token(ds_write, permissions=["at"])),
         )
 

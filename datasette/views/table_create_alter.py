@@ -1528,9 +1528,7 @@ class TableAlterView(BaseView):
             self._apply_alter(request, resolved, alter_request, m2m_adds, m2m_drops)
         )
 
-    async def _apply_alter(
-        self, request, resolved, alter_request, m2m_adds, m2m_drops
-    ):
+    async def _apply_alter(self, request, resolved, alter_request, m2m_adds, m2m_drops):
         db = resolved.db
         database_name = db.name
         table_name = resolved.table
