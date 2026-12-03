@@ -4704,9 +4704,7 @@ async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
 
 
 @pytest.mark.parametrize("cancel_count", [1, 2])
-async def test_cancelled_rename_finishes_saved_label_migration(
-    ds_write, monkeypatch, cancel_count
-):
+async def test_cancelled_rename_migration(ds_write, monkeypatch, cancel_count):
     await ds_write.invoke_startup()
     await ds_write.set_label_column("data", "docs", "title")
     migrate = ds_write._rename_saved_label
