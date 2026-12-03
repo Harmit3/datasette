@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import time
 import urllib.parse
@@ -20,6 +21,7 @@ from sqlite_utils.utils import suggest_column_types
 from datasette.column_types import SQLiteType
 from datasette.database import QueryInterrupted
 from datasette.events import AlterTableEvent, CreateTableEvent, InsertRowsEvent
+from datasette.labels import sqlite_identifier_lower
 from datasette.m2m_schema import (
     MAX_M2M_PER_CREATE_TABLE,
     M2MSchemaError,
@@ -58,6 +60,8 @@ from .m2m_schema import (
     m2m_dropped_events,
     relationship_metadata,
 )
+
+logger = logging.getLogger(__name__)
 
 CREATE_TABLE_COLUMN_TYPES = ["text", "integer", "float", "blob"]
 CREATE_TABLE_SQLITE_TYPES = {
@@ -1521,6 +1525,15 @@ class TableAlterView(BaseView):
         except M2MSchemaError as e:
             return Response.error([e.message], e.status)
 
+        return await self._apply_alter(
+            request, resolved, alter_request, m2m_adds, m2m_drops
+        )
+
+    async def _apply_alter(self, request, resolved, alter_request, m2m_adds, m2m_drops):
+        db = resolved.db
+        database_name = db.name
+        table_name = resolved.table
+
         def alter_table(conn):
             before_schema = _table_schema_from_conn(conn, table_name)
             # Drop junction tables first, so a new relationship or the
@@ -1724,76 +1737,148 @@ class TableAlterView(BaseView):
                     raise M2MSchemaError(f"operations.{index}: {e.message}", e.status)
             return before_schema, after_schema, after_table_name, dropped, created
 
-        try:
+        async def write_and_migrate(events):
+            try:
+                (
+                    before_schema,
+                    after_schema,
+                    after_table_name,
+                    m2m_dropped,
+                    m2m_created,
+                ) = await db.execute_write_fn(
+                    alter_table, request=request, _deferred_events=events
+                )
+            except M2MSchemaError as e:
+                return Response.error([e.message], e.status)
+            except Exception as e:  # noqa: BLE001
+                # TODO: narrow to expected write errors so Datasette bugs surface as 500s
+                return Response.error([str(e)], 400)
+
+            # Only migrate saved labels after the schema transaction succeeds.
+            dropped_names = {
+                sqlite_identifier_lower(operation.args.name)
+                for operation in alter_request.operations
+                if operation.op == "drop_column"
+            }
+            rename = {
+                operation.args.name: operation.args.to
+                for operation in alter_request.operations
+                if operation.op == "rename_column"
+                and sqlite_identifier_lower(operation.args.name) not in dropped_names
+            }
+            label_migration_failed = False
+            try:
+                label_migration_failed = await self.ds._rename_saved_label(
+                    database_name,
+                    table_name,
+                    after_table_name,
+                    rename,
+                    dropped=dropped_names,
+                    _deferred_events=events,
+                )
+            except Exception:
+                # The schema is already committed. Report that outcome and emit
+                # its events even if the independent metadata write fails.
+                label_migration_failed = True
+                logger.exception(
+                    "Saved label migration failed for %r.%r -> %r",
+                    database_name,
+                    table_name,
+                    after_table_name,
+                )
+
+            return (
+                before_schema,
+                after_schema,
+                after_table_name,
+                m2m_dropped,
+                m2m_created,
+                label_migration_failed,
+            )
+
+        async def finish(result):
+            if isinstance(result, Response):
+                return result
             (
                 before_schema,
                 after_schema,
                 after_table_name,
                 m2m_dropped,
                 m2m_created,
-            ) = await db.execute_write_fn(alter_table, request=request)
-        except M2MSchemaError as e:
-            return Response.error([e.message], e.status)
-        except Exception as e:  # noqa: BLE001
-            # TODO: narrow to expected write errors so Datasette bugs surface as 500s
-            return Response.error([str(e)], 400)
+                label_migration_failed,
+            ) = result
+            if m2m_dropped:
+                await m2m_dropped_events(self.ds, request, db, m2m_dropped)
 
-        if m2m_dropped:
-            await m2m_dropped_events(self.ds, request, db, m2m_dropped)
-
-        altered = before_schema != after_schema
-        if altered:
-            await self.ds.track_event(
-                AlterTableEvent(
-                    request.actor,
-                    database=database_name,
-                    table=after_table_name,
-                    before_schema=before_schema,
-                    after_schema=after_schema,
+            altered = before_schema != after_schema
+            if altered:
+                await self.ds._dispatch_label_schema_events(
+                    [
+                        AlterTableEvent(
+                            request.actor,
+                            database=database_name,
+                            table=after_table_name,
+                            before_schema=before_schema,
+                            after_schema=after_schema,
+                        )
+                    ]
                 )
+
+            table_url = self.ds.absolute_url(
+                request, self.ds.urls.table(database_name, after_table_name)
             )
-
-        table_url = self.ds.absolute_url(
-            request, self.ds.urls.table(database_name, after_table_name)
-        )
-        table_api_url = self.ds.absolute_url(
-            request, self.ds.urls.table(database_name, after_table_name, format="json")
-        )
-        details = {
-            "ok": True,
-            "database": database_name,
-            "table": after_table_name,
-            "table_url": table_url,
-            "table_api_url": table_api_url,
-            "altered": altered,
-            "schema": after_schema,
-            "before_schema": before_schema,
-            "operations_applied": len(alter_request.operations),
-        }
-        if m2m_adds or m2m_drops:
-            await m2m_created_events(self.ds, request, db, m2m_created)
-            config = await self.ds.table_config(database_name, after_table_name)
-            details["m2m_config"] = m2m_config_kind(config)
-            details["created_tables"] = [
-                name for created in m2m_created for name, _ in created.created_tables
-            ]
-            details["dropped_tables"] = [junction for junction, _ in m2m_dropped]
-            details["m2m"] = {}
-            for created in m2m_created:
-                details["m2m"].update(
-                    await relationship_metadata(
-                        self.ds, request, db, after_table_name, created
-                    )
+            table_api_url = self.ds.absolute_url(
+                request,
+                self.ds.urls.table(database_name, after_table_name, format="json"),
+            )
+            details = {
+                "ok": True,
+                "database": database_name,
+                "table": after_table_name,
+                "table_url": table_url,
+                "table_api_url": table_api_url,
+                "altered": altered,
+                "schema": after_schema,
+                "before_schema": before_schema,
+                "operations_applied": len(alter_request.operations),
+            }
+            if label_migration_failed:
+                details["label_migration_warning"] = (
+                    "The schema change succeeded but the saved label could not "
+                    "be migrated. Choose a valid label using Set label column "
+                    "on the resulting table."
                 )
-            details["m2m_dropped"] = [
-                {
-                    "junction": junction,
-                    "row_count": row_count,
-                    "relationships": names,
-                }
-                for (junction, row_count), (_, _, names) in zip(m2m_dropped, m2m_drops)
-            ]
-        return Response.json(details, status=200)
+            if m2m_adds or m2m_drops:
+                await m2m_created_events(self.ds, request, db, m2m_created)
+                config = await self.ds.table_config(database_name, after_table_name)
+                details["m2m_config"] = m2m_config_kind(config)
+                details["created_tables"] = [
+                    name
+                    for created in m2m_created
+                    for name, _ in created.created_tables
+                ]
+                details["dropped_tables"] = [junction for junction, _ in m2m_dropped]
+                details["m2m"] = {}
+                for created in m2m_created:
+                    details["m2m"].update(
+                        await relationship_metadata(
+                            self.ds, request, db, after_table_name, created
+                        )
+                    )
+                dropped_pairs = zip(m2m_dropped, m2m_drops)
+                details["m2m_dropped"] = [
+                    {
+                        "junction": junction,
+                        "row_count": row_count,
+                        "relationships": names,
+                    }
+                    for (junction, row_count), (_, _, names) in dropped_pairs
+                ]
+            return Response.json(details, status=200)
+
+        return await self.ds._finish_label_schema_operation(
+            database_name, write_and_migrate, finish
+        )
 
     async def _check_m2m_operations(self, request, resolved, operations):
         """

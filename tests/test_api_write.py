@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import pytest
@@ -4464,3 +4465,403 @@ async def test_insert_ignore_counts_inserted_and_ignored(
     assert [
         tuple(row) for row in await db.execute("select id, title from docs order by id")
     ] == [(1, "One"), (2, "Two"), (3, "3"), (4, "Four")]
+
+
+@pytest.mark.parametrize(
+    "saved,operations,new_table,expected",
+    [
+        (
+            "title",
+            [{"op": "rename_table", "args": {"to": "documents"}}],
+            "documents",
+            "title",
+        ),
+        (
+            "title",
+            [{"op": "rename_column", "args": {"name": "title", "to": "headline"}}],
+            "docs",
+            "headline",
+        ),
+        (
+            "{title} ({{title}}) {age} {title}",
+            [
+                {"op": "rename_column", "args": {"name": "title", "to": "headline"}},
+                {"op": "rename_column", "args": {"name": "age", "to": "years"}},
+                {"op": "rename_table", "args": {"to": "documents"}},
+            ],
+            "documents",
+            "{headline} ({{title}}) {years} {headline}",
+        ),
+        (
+            "title",
+            [{"op": "rename_column", "args": {"name": "age", "to": "years"}}],
+            "docs",
+            "title",
+        ),
+        (
+            None,
+            [{"op": "rename_table", "args": {"to": "documents"}}],
+            "documents",
+            None,
+        ),
+    ],
+)
+async def test_alter_table_preserves_saved_label(
+    tmp_path, saved, operations, new_table, expected
+):
+    data = str(tmp_path / "data.db")
+    internal = str(tmp_path / "internal.db")
+    conn = sqlite3.connect(data)
+    try:
+        conn.execute(
+            "create table docs (id integer primary key, title text, age integer)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    ds = Datasette([data], internal=internal)
+    ds.root_enabled = True
+    try:
+        await ds.invoke_startup()
+        if saved is not None:
+            await ds.set_label_column("data", "docs", saved)
+        response = await ds.client.post(
+            "/data/docs/-/alter",
+            json={"operations": operations},
+            headers=_headers(write_token(ds, permissions=["at"])),
+        )
+        assert response.status_code == 200, response.text
+        assert await ds.get_label_column("data", new_table) == expected
+        if new_table != "docs":
+            assert await ds.get_label_column("data", "docs") is None
+        if expected is not None:
+            label = await ds.get_database("data").table_label(new_table)
+            assert label.source == "saved"
+            assert label.spec == expected
+    finally:
+        ds.close()
+
+    reopened = Datasette([data], internal=internal)
+    try:
+        await reopened.invoke_startup()
+        assert await reopened.get_label_column("data", new_table) == expected
+        if new_table != "docs":
+            assert await reopened.get_label_column("data", "docs") is None
+    finally:
+        reopened.close()
+
+
+async def test_failed_alter_table_does_not_change_saved_label(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "headline"}},
+                {"op": "add_column", "args": {"name": "id", "type": "text"}},
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 400, response.text
+    assert await ds_write.get_label_column("data", "docs") == "title"
+    assert (await ds_write.get_database("data").table_label("docs")).spec == "title"
+
+
+async def test_saved_label_migration_matches_ascii_case(ds_write):
+    await ds_write.invoke_startup()
+    db = ds_write.get_database("data")
+    await ds_write.set_label_column("data", "docs", "{title}: {{TITLE}}")
+    await db.execute_write("ALTER TABLE docs RENAME COLUMN title TO headline")
+    await ds_write._rename_saved_label("data", "docs", "docs", {"TITLE": "headline"})
+    assert await ds_write.get_label_column("data", "docs") == "{headline}: {{TITLE}}"
+    assert (await db.table_label("docs")).source == "saved"
+
+
+async def test_saved_label_migration_failure_preserves_schema_event(
+    ds_write, monkeypatch
+):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+
+    async def fail_migration(*args, **kwargs):
+        raise RuntimeError("simulated metadata write failure")
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", fail_migration)
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["ok"] is True
+    assert response.json()["table"] == "documents"
+    assert "label_migration_warning" in response.json()
+    assert "documents" in await ds_write.get_database("data").table_names()
+    assert last_event(ds_write).name == "alter-table"
+    assert last_event(ds_write).table == "documents"
+
+
+async def test_saved_label_migration_does_not_replace_destination(ds_write):
+    await ds_write.invoke_startup()
+    db = ds_write.get_database("data")
+    await db.execute_write(
+        "create table documents (id integer primary key, age integer)"
+    )
+    await ds_write.set_label_column("data", "documents", "age")
+    await db.execute_write("drop table documents")
+    await ds_write.set_label_column("data", "docs", "title")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "documents") == "age"
+    assert await ds_write.get_label_column("data", "docs") == "title"
+
+
+async def test_saved_label_cache_read_overlapping_rename(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    internal = ds_write.get_internal_database()
+    execute = internal.execute
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+
+    async def paused_execute(sql, *args, **kwargs):
+        rows = await execute(sql, *args, **kwargs)
+        if "FROM label_columns" in sql and not read_started.is_set():
+            read_started.set()
+            await release_read.wait()
+        return rows
+
+    monkeypatch.setattr(internal, "execute", paused_execute)
+    reader = asyncio.create_task(ds_write.get_label_column("data", "docs"))
+    try:
+        await asyncio.wait_for(read_started.wait(), timeout=10)
+        await ds_write.get_database("data").execute_write(
+            "ALTER TABLE docs RENAME TO documents"
+        )
+        await ds_write._rename_saved_label("data", "docs", "documents", {})
+    finally:
+        release_read.set()
+        assert await reader is None
+    assert await ds_write.get_label_column("data", "documents") == "title"
+
+
+async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    migrate = ds_write._rename_saved_label
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def paused_migration(database, table, new_table, rename, **kwargs):
+        if table == "docs":
+            first_started.set()
+            await release_first.wait()
+        return await migrate(database, table, new_table, rename, **kwargs)
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
+    lock = ds_write._label_schema_lock("data")
+    original_acquire = lock.acquire
+    second_waiting = asyncio.Event()
+
+    async def observe_acquire():
+        if lock.locked():
+            second_waiting.set()
+        return await original_acquire()
+
+    monkeypatch.setattr(lock, "acquire", observe_acquire)
+
+    async def rename(table, destination):
+        return await ds_write.client.post(
+            f"/data/{table}/-/alter",
+            json={"operations": [{"op": "rename_table", "args": {"to": destination}}]},
+            headers=_headers(write_token(ds_write, permissions=["at"])),
+        )
+
+    first = asyncio.create_task(rename("docs", "documents"))
+    second = None
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=10)
+        second = asyncio.create_task(rename("documents", "articles"))
+        await asyncio.wait_for(second_waiting.wait(), timeout=10)
+        assert "articles" not in await ds_write.get_database("data").table_names()
+    finally:
+        release_first.set()
+        response = await first
+        assert response.status_code == 200, response.text
+        if second is not None:
+            response = await second
+            assert response.status_code == 200, response.text
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") is None
+    assert await ds_write.get_label_column("data", "articles") == "title"
+
+
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancelled_rename_migration(ds_write, monkeypatch, cancel_count):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    migrate = ds_write._rename_saved_label
+    migration_started = asyncio.Event()
+    release_migration = asyncio.Event()
+
+    async def paused_migration(*args, **kwargs):
+        migration_started.set()
+        await release_migration.wait()
+        return await migrate(*args, **kwargs)
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
+    request = asyncio.create_task(
+        ds_write.client.post(
+            "/data/docs/-/alter",
+            json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+            headers=_headers(write_token(ds_write, permissions=["at"])),
+        )
+    )
+    try:
+        await asyncio.wait_for(migration_started.wait(), timeout=10)
+        for _ in range(cancel_count):
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done()
+    finally:
+        release_migration.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") == "title"
+    assert last_event(ds_write).name == "alter-table"
+    assert last_event(ds_write).table == "documents"
+
+
+async def test_saved_label_cancelled_before_lock_admission(ds_write):
+    await ds_write.invoke_startup()
+    lock = ds_write._label_schema_lock("data")
+    called = False
+    started = asyncio.Event()
+
+    async def operation(events):
+        nonlocal called
+        called = True
+
+    async def request():
+        started.set()
+        await ds_write._finish_label_schema_operation("data", operation)
+
+    async with lock:
+        task = asyncio.create_task(request())
+        await started.wait()
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=5)
+    # Drain after releasing the lock, even when the admission guard regresses.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
+    assert task in done
+    assert not called
+
+
+async def test_saved_label_event_delivery_runs_outside_lock(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    original_track_event = ds_write.track_event
+    observed = []
+
+    async def listener(event):
+        if isinstance(event, RenameTableEvent):
+            locked = ds_write._label_schema_lock("data").locked()
+            saved = await ds_write.get_label_column("data", "documents")
+            observed.append((locked, saved))
+            if not locked:
+                await ds_write.set_label_column("data", "documents", "age")
+            raise TypeError("simulated listener failure")
+        await original_track_event(event)
+
+    monkeypatch.setattr(ds_write, "track_event", listener)
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert observed == [(False, "title")]
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") == "age"
+    assert last_event(ds_write).name == "alter-table"
+
+
+async def test_saved_label_unrepresentable_rename_warns(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "new{title"}}
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None
+
+
+@pytest.mark.parametrize("rename_table", [False, True])
+async def test_saved_label_dropped_column_is_not_reused(ds_write, rename_table):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    operations = [
+        {"op": "drop_column", "args": {"name": "title"}},
+        {"op": "rename_column", "args": {"name": "score", "to": "title"}},
+    ]
+    new_table = "docs"
+    if rename_table:
+        new_table = "documents"
+        operations.append({"op": "rename_table", "args": {"to": new_table}})
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": operations},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", new_table) is None
+
+
+async def test_saved_label_unrepresentable_rename_reusing_name(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "new{title"}},
+                {"op": "rename_column", "args": {"name": "score", "to": "title"}},
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" in response.json()
+    assert await ds_write.get_label_column("data", "docs") is None
+
+
+async def test_saved_label_empty_rename_target(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "{title}: {age}")
+    operations = [{"op": "rename_column", "args": {"name": "title", "to": ""}}]
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={"operations": operations},
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 200, response.text
+    assert "label_migration_warning" not in response.json()
+    assert await ds_write.get_label_column("data", "docs") == "{title}: {age}"

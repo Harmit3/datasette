@@ -330,6 +330,7 @@ class Database:
         returning_limit=EXECUTE_WRITE_RETURNING_LIMIT,
         transaction=True,
         time_limit_ms=2000,
+        _deferred_events=None,
     ):
         self._check_not_closed()
         if returning_limit < 0:
@@ -366,7 +367,11 @@ class Database:
                     span.set_attribute(PARAM_COUNT, len(params))
                 with record_operation_duration(self.name, "write"):
                     results = await self._execute_write_fn(
-                        _inner, block=block, request=request, transaction=transaction
+                        _inner,
+                        block=block,
+                        request=request,
+                        transaction=transaction,
+                        _deferred_events=_deferred_events,
                     )
         return results
 
@@ -473,7 +478,9 @@ class Database:
 
         return await self.execute_isolated_fn(_analyze_sql)
 
-    async def execute_write_fn(self, fn, *, block=True, transaction=True, request=None):
+    async def execute_write_fn(
+        self, fn, *, block=True, transaction=True, request=None, _deferred_events=None
+    ):
         """Run `fn(conn)` on the write connection, traced as a `db.query` span.
 
         The SQL-string write methods call `_execute_write_fn()` directly to
@@ -488,11 +495,19 @@ class Database:
             span.set_attribute(CALLBACK, name)
             with record_operation_duration(self.name, "write"):
                 return await self._execute_write_fn(
-                    fn, block=block, transaction=transaction, request=request
+                    fn,
+                    block=block,
+                    transaction=transaction,
+                    request=request,
+                    _deferred_events=_deferred_events,
                 )
 
-    async def _execute_write_fn(self, fn, block=True, transaction=True, request=None):
+    async def _execute_write_fn(
+        self, fn, block=True, transaction=True, request=None, _deferred_events=None
+    ):
         self._check_not_closed()
+        if _deferred_events is not None and not block:
+            raise ValueError("Deferred events require a blocking write")
         pending_events = []
 
         def track_event(event):
@@ -527,8 +542,11 @@ class Database:
                 fn, block=block, transaction=transaction
             )
         if block:
-            for event in pending_events:
-                await self.ds.track_event(event)
+            if _deferred_events is not None:
+                _deferred_events.extend(pending_events)
+            else:
+                for event in pending_events:
+                    await self.ds.track_event(event)
         else:
             # For non-blocking writes, spawn a background task to
             # dispatch events after the write thread completes

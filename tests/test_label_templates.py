@@ -539,3 +539,10 @@ async def test_label_template_cannot_inject_sql():
         {"pks": {"id": 1}, "path": "1", "label": expected}
     ]
     assert await db.table_exists("canary")
+
+
+def test_resolve_label_distinguishes_non_ascii_identifiers():
+    columns = ["É", "é", "Title"]
+    assert resolve_label("é", columns, "saved").column == "é"
+    assert resolve_label("É", columns, "saved").column == "É"
+    assert resolve_label("TITLE", columns, "saved").column == "Title"

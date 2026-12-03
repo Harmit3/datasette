@@ -79,6 +79,13 @@ def parse_label_spec(spec: str) -> tuple:
     return tuple(parts)
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def sqlite_identifier_lower(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
+
+
 def resolve_label(spec: str, column_names, source: str) -> TableLabel:
     """
     The ``TableLabel`` for ``spec`` (see ``parse_label_spec()``) on a table
@@ -90,11 +97,11 @@ def resolve_label(spec: str, column_names, source: str) -> TableLabel:
     parts = parse_label_spec(spec)
     by_lower = {}
     for name in column_names:
-        by_lower.setdefault(name.lower(), name)
+        by_lower.setdefault(sqlite_identifier_lower(name), name)
     resolved = []
     for kind, value in parts:
         if kind == "column":
-            actual = by_lower.get(value.lower())
+            actual = by_lower.get(sqlite_identifier_lower(value))
             if actual is None:
                 raise LabelTemplateError(f"Column not found: {value}")
             value = actual

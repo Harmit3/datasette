@@ -48,7 +48,13 @@ from .context_debug import build_context_debug, context_as_json
 from .csrf import CrossOriginProtectionMiddleware
 from .database import Database, QueryInterrupted, _schema_checks
 from .events import Event
-from .labels import LabelTemplateError, resolve_label
+from .labels import (
+    LabelTemplateError,
+    TableLabel,
+    parse_label_spec,
+    resolve_label,
+    sqlite_identifier_lower,
+)
 from .plugins import DEFAULT_PLUGINS, get_plugins, pm
 from .renderer import json_renderer
 from .resources import DatabaseResource, TableResource
@@ -536,6 +542,8 @@ class Datasette:
         # {(database, table): label_column} saved with set_label_column(),
         # read from the internal database the first time it is needed
         self._saved_label_columns = None
+        self._saved_label_generation = 0
+        self._label_schema_locks: dict[str, asyncio.Lock] = {}
         self._setup_db_done = False
         self._suppress_background_tasks = False
         try:
@@ -1551,16 +1559,69 @@ class Datasette:
             [database, resource, column],
         )
 
+    def _invalidate_saved_labels(self):
+        self._saved_label_generation += 1
+        self._saved_label_columns = None
+
     async def _label_columns(self) -> dict:
-        if self._saved_label_columns is None:
+        while self._saved_label_columns is None:
+            generation = self._saved_label_generation
             rows = await self.get_internal_database().execute(
                 "SELECT database_name, resource_name, label_column FROM label_columns"
             )
-            self._saved_label_columns = {
-                (database, table): label_column
-                for database, table, label_column in rows.rows
-            }
+            if generation == self._saved_label_generation:
+                self._saved_label_columns = {
+                    (database, table): label_column
+                    for database, table, label_column in rows.rows
+                }
         return self._saved_label_columns
+
+    def _label_schema_lock(self, database: str) -> asyncio.Lock:
+        # Keep alter requests and label edits ordered within this instance.
+        if database not in self._label_schema_locks:
+            self._label_schema_locks[database] = asyncio.Lock()
+        return self._label_schema_locks[database]
+
+    async def _dispatch_label_schema_events(self, events):
+        for event in events:
+            try:
+                await self.track_event(event)
+            except Exception:
+                logger.exception("Event delivery failed after schema or label write")
+
+    async def _finish_label_schema_operation(self, database, operation, finish=None):
+        # Cancellation while waiting for admission must not submit a write.
+        lock = self._label_schema_lock(database)
+        await lock.acquire()
+
+        async def run():
+            events = []
+            try:
+                result = await operation(events)
+            finally:
+                lock.release()
+            # Listeners can themselves write labels. Never await them while
+            # holding the schema lock.
+            await self._dispatch_label_schema_events(events)
+            if finish is not None:
+                return await finish(result)
+            return result
+
+        task = asyncio.create_task(run())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled() and task.exception() is not None:
+                logger.error(
+                    "Label or schema operation failed after cancellation",
+                    exc_info=task.exception(),
+                )
+            raise
 
     async def get_label_column(self, database: str, table: str) -> str | None:
         """
@@ -1584,26 +1645,117 @@ class Datasette:
         """
         if not self.internal_db_created:
             await self.refresh_schemas(force=True)
-        internal_db = self.get_internal_database()
-        if label_column is None:
-            await internal_db.execute_write(
-                "DELETE FROM label_columns "
+
+        async def write_label(events):
+            internal_db = self.get_internal_database()
+            if label_column is None:
+                await internal_db.execute_write(
+                    "DELETE FROM label_columns "
+                    "WHERE database_name = ? AND resource_name = ?",
+                    [database, table],
+                    _deferred_events=events,
+                )
+            else:
+                db = self.get_database(database)
+                names = (await db.table_column_details(table)).names
+                if not names:
+                    raise LabelTemplateError(f"Table not found: {table}")
+                spec = resolve_label(label_column, names, "saved").spec
+                await internal_db.execute_write(
+                    "INSERT OR REPLACE INTO label_columns "
+                    "(database_name, resource_name, label_column) VALUES (?, ?, ?)",
+                    [database, table, spec],
+                    _deferred_events=events,
+                )
+            self._invalidate_saved_labels()
+
+        await self._finish_label_schema_operation(database, write_label)
+
+    async def _rename_saved_label(
+        self,
+        database: str,
+        table: str,
+        new_table: str,
+        rename: dict[str, str],
+        *,
+        dropped=(),
+        _deferred_events=None,
+    ) -> bool:
+        """Follow a successful schema rename; return True if repair is needed."""
+        if not self.internal_db_created:
+            return False
+        if table == new_table and not rename and not dropped:
+            return False
+        dropped_names = {sqlite_identifier_lower(name) for name in dropped}
+
+        def migrate(conn):
+            row = conn.execute(
+                "SELECT label_column FROM label_columns "
                 "WHERE database_name = ? AND resource_name = ?",
                 [database, table],
+            ).fetchone()
+            if row is None:
+                return False, False
+            saved = spec = row[0]
+            needs_repair = False
+            try:
+                parts = parse_label_spec(saved)
+                for kind, value in parts:
+                    if kind != "column":
+                        continue
+                    if sqlite_identifier_lower(value) in dropped_names:
+                        raise LabelTemplateError("A saved label column was dropped")
+                by_name = {
+                    sqlite_identifier_lower(old): new
+                    for old, new in rename.items()
+                    if new
+                }
+                renamed = tuple(
+                    (
+                        kind,
+                        (
+                            by_name.get(sqlite_identifier_lower(value), value)
+                            if kind == "column"
+                            else value
+                        ),
+                    )
+                    for kind, value in parts
+                )
+                if renamed != parts:
+                    candidate = TableLabel(parts=renamed, source="saved").spec
+                    # Not every SQLite identifier is representable in a label.
+                    # Do not keep a spec that might bind to a reused name.
+                    if parse_label_spec(candidate) == renamed:
+                        spec = candidate
+                    else:
+                        needs_repair = True
+            except LabelTemplateError:
+                needs_repair = True
+            if needs_repair:
+                # Remove only the source setting, not any existing destination
+                # setting. The table will use its configured or inferred label.
+                conn.execute(
+                    "DELETE FROM label_columns "
+                    "WHERE database_name = ? AND resource_name = ?",
+                    [database, table],
+                )
+                return True, True
+            if table == new_table and saved == spec:
+                return False, needs_repair
+            conn.execute(
+                "UPDATE label_columns "
+                "SET resource_name = ?, label_column = ? "
+                "WHERE database_name = ? AND resource_name = ?",
+                [new_table, spec, database, table],
             )
-            (await self._label_columns()).pop((database, table), None)
-            return
-        db = self.get_database(database)
-        names = (await db.table_column_details(table)).names
-        if not names:
-            raise LabelTemplateError(f"Table not found: {table}")
-        spec = resolve_label(label_column, names, "saved").spec
-        await internal_db.execute_write(
-            "INSERT OR REPLACE INTO label_columns "
-            "(database_name, resource_name, label_column) VALUES (?, ?, ?)",
-            [database, table, spec],
+            return True, needs_repair
+
+        changed, needs_repair = await self.get_internal_database().execute_write_fn(
+            migrate, _deferred_events=_deferred_events
         )
-        (await self._label_columns())[(database, table)] = spec
+        if changed:
+            self._invalidate_saved_labels()
+        return needs_repair
 
     def capped_time_limit_ms(self, time_limit_ms):
         """

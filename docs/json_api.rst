@@ -3670,6 +3670,22 @@ A successful response returns the new schema and the previous schema. If the req
         "operations_applied": 11
     }
 
+Saved label settings follow successful table and column renames through this
+endpoint. If a saved label references a dropped column, or a renamed column
+cannot be represented in its label template, Datasette removes the unusable
+saved setting. An existing destination setting is not overwritten.
+
+If the schema change succeeds but the label setting cannot be preserved,
+the response includes a ``label_migration_warning`` string. The schema change
+has already committed: do not retry the original alter request. An actor with
+``set-label-column`` permission can choose a valid label on the resulting table.
+
+These updates use separate transactions in the database being altered and
+the internal database. They coordinate alter requests and label edits within
+one Datasette instance, not schema changes made through other writers or
+processes. A process interruption between the two commits may require
+manual label repair.
+
 Any errors will use the :ref:`standard error format <json_api_errors>`, with a ``400`` status code for a bad input or a ``403`` status code for an authentication or permission error.
 
 .. _TableAlterView_m2m:
