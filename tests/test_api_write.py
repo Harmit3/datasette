@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import pytest
@@ -4620,3 +4621,108 @@ async def test_saved_label_migration_does_not_replace_destination(ds_write):
     assert "label_migration_warning" in response.json()
     assert await ds_write.get_label_column("data", "documents") == "age"
     assert await ds_write.get_label_column("data", "docs") == "title"
+
+
+async def test_saved_label_cache_read_overlapping_rename(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    internal = ds_write.get_internal_database()
+    execute = internal.execute
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+
+    async def paused_execute(sql, *args, **kwargs):
+        rows = await execute(sql, *args, **kwargs)
+        if "FROM label_columns" in sql and not read_started.is_set():
+            read_started.set()
+            await release_read.wait()
+        return rows
+
+    monkeypatch.setattr(internal, "execute", paused_execute)
+    reader = asyncio.create_task(ds_write.get_label_column("data", "docs"))
+    try:
+        await asyncio.wait_for(read_started.wait(), timeout=10)
+        await ds_write.get_database("data").execute_write(
+            "ALTER TABLE docs RENAME TO documents"
+        )
+        await ds_write._rename_saved_label("data", "docs", "documents", {})
+    finally:
+        release_read.set()
+        assert await reader is None
+    assert await ds_write.get_label_column("data", "documents") == "title"
+
+
+async def test_saved_label_consecutive_renames(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    migrate = ds_write._rename_saved_label
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def paused_migration(database, table, new_table, rename):
+        if table == "docs":
+            first_started.set()
+            await release_first.wait()
+        await migrate(database, table, new_table, rename)
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
+
+    async def rename(table, destination):
+        return await ds_write.client.post(
+            f"/data/{table}/-/alter",
+            json={
+                "operations": [{"op": "rename_table", "args": {"to": destination}}]
+            },
+            headers=_headers(write_token(ds_write, permissions=["at"])),
+        )
+
+    first = asyncio.create_task(rename("docs", "documents"))
+    second = None
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=10)
+        second = asyncio.create_task(rename("documents", "articles"))
+        await asyncio.sleep(0)
+    finally:
+        release_first.set()
+        response = await first
+        assert response.status_code == 200, response.text
+        if second is not None:
+            response = await second
+            assert response.status_code == 200, response.text
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") is None
+    assert await ds_write.get_label_column("data", "articles") == "title"
+
+
+async def test_cancelled_rename_finishes_saved_label_migration(ds_write, monkeypatch):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    migrate = ds_write._rename_saved_label
+    migration_started = asyncio.Event()
+    release_migration = asyncio.Event()
+
+    async def paused_migration(*args):
+        migration_started.set()
+        await release_migration.wait()
+        await migrate(*args)
+
+    monkeypatch.setattr(ds_write, "_rename_saved_label", paused_migration)
+    request = asyncio.create_task(
+        ds_write.client.post(
+            "/data/docs/-/alter",
+            json={"operations": [{"op": "rename_table", "args": {"to": "documents"}}]},
+            headers=_headers(write_token(ds_write, permissions=["at"])),
+        )
+    )
+    try:
+        await asyncio.wait_for(migration_started.wait(), timeout=10)
+        request.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release_migration.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert await ds_write.get_label_column("data", "docs") is None
+    assert await ds_write.get_label_column("data", "documents") == "title"
+    assert last_event(ds_write).name == "alter-table"
+    assert last_event(ds_write).table == "documents"

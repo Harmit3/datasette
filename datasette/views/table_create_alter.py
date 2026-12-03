@@ -1524,6 +1524,17 @@ class TableAlterView(BaseView):
         except M2MSchemaError as e:
             return Response.error([e.message], e.status)
 
+        return await self.ds._finish_label_schema_operation(
+            self._apply_alter(request, resolved, alter_request, m2m_adds, m2m_drops)
+        )
+
+    async def _apply_alter(
+        self, request, resolved, alter_request, m2m_adds, m2m_drops
+    ):
+        db = resolved.db
+        database_name = db.name
+        table_name = resolved.table
+
         def alter_table(conn):
             before_schema = _table_schema_from_conn(conn, table_name)
             # Drop junction tables first, so a new relationship or the
@@ -1727,41 +1738,43 @@ class TableAlterView(BaseView):
                     raise M2MSchemaError(f"operations.{index}: {e.message}", e.status)
             return before_schema, after_schema, after_table_name, dropped, created
 
-        try:
-            (
-                before_schema,
-                after_schema,
-                after_table_name,
-                m2m_dropped,
-                m2m_created,
-            ) = await db.execute_write_fn(alter_table, request=request)
-        except M2MSchemaError as e:
-            return Response.error([e.message], e.status)
-        except Exception as e:  # noqa: BLE001
-            # TODO: narrow to expected write errors so Datasette bugs surface as 500s
-            return Response.error([str(e)], 400)
+        # Hold this across both writes, but not plugin event delivery.
+        async with self.ds._label_schema_lock(database_name):
+            try:
+                (
+                    before_schema,
+                    after_schema,
+                    after_table_name,
+                    m2m_dropped,
+                    m2m_created,
+                ) = await db.execute_write_fn(alter_table, request=request)
+            except M2MSchemaError as e:
+                return Response.error([e.message], e.status)
+            except Exception as e:  # noqa: BLE001
+                # TODO: narrow to expected write errors so Datasette bugs surface as 500s
+                return Response.error([str(e)], 400)
 
-        # Only migrate saved labels after the schema transaction succeeds.
-        rename = {
-            operation.args.name: operation.args.to
-            for operation in alter_request.operations
-            if operation.op == "rename_column"
-        }
-        label_migration_failed = False
-        try:
-            await self.ds._rename_saved_label(
-                database_name, table_name, after_table_name, rename
-            )
-        except Exception:
-            # The schema is already committed. Report that outcome and emit
-            # its events even if the independent metadata write fails.
-            label_migration_failed = True
-            logger.exception(
-                "Saved label migration failed for %r.%r -> %r",
-                database_name,
-                table_name,
-                after_table_name,
-            )
+            # Only migrate saved labels after the schema transaction succeeds.
+            rename = {
+                operation.args.name: operation.args.to
+                for operation in alter_request.operations
+                if operation.op == "rename_column"
+            }
+            label_migration_failed = False
+            try:
+                await self.ds._rename_saved_label(
+                    database_name, table_name, after_table_name, rename
+                )
+            except Exception:
+                # The schema is already committed. Report that outcome and emit
+                # its events even if the independent metadata write fails.
+                label_migration_failed = True
+                logger.exception(
+                    "Saved label migration failed for %r.%r -> %r",
+                    database_name,
+                    table_name,
+                    after_table_name,
+                )
 
         if m2m_dropped:
             await m2m_dropped_events(self.ds, request, db, m2m_dropped)
