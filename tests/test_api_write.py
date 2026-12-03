@@ -4464,3 +4464,105 @@ async def test_insert_ignore_counts_inserted_and_ignored(
     assert [
         tuple(row) for row in await db.execute("select id, title from docs order by id")
     ] == [(1, "One"), (2, "Two"), (3, "3"), (4, "Four")]
+
+
+@pytest.mark.parametrize(
+    "saved,operations,new_table,expected",
+    [
+        (
+            "title",
+            [{"op": "rename_table", "args": {"to": "documents"}}],
+            "documents",
+            "title",
+        ),
+        (
+            "title",
+            [{"op": "rename_column", "args": {"name": "title", "to": "headline"}}],
+            "docs",
+            "headline",
+        ),
+        (
+            "{title} ({{title}}) {age} {title}",
+            [
+                {"op": "rename_column", "args": {"name": "title", "to": "headline"}},
+                {"op": "rename_column", "args": {"name": "age", "to": "years"}},
+                {"op": "rename_table", "args": {"to": "documents"}},
+            ],
+            "documents",
+            "{headline} ({{title}}) {years} {headline}",
+        ),
+        (
+            "title",
+            [{"op": "rename_column", "args": {"name": "age", "to": "years"}}],
+            "docs",
+            "title",
+        ),
+        (
+            None,
+            [{"op": "rename_table", "args": {"to": "documents"}}],
+            "documents",
+            None,
+        ),
+    ],
+)
+async def test_alter_table_preserves_saved_label(
+    tmp_path, saved, operations, new_table, expected
+):
+    data = str(tmp_path / "data.db")
+    internal = str(tmp_path / "internal.db")
+    conn = sqlite3.connect(data)
+    try:
+        conn.execute(
+            "create table docs (id integer primary key, title text, age integer)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    ds = Datasette([data], internal=internal)
+    ds.root_enabled = True
+    try:
+        await ds.invoke_startup()
+        if saved is not None:
+            await ds.set_label_column("data", "docs", saved)
+        response = await ds.client.post(
+            "/data/docs/-/alter",
+            json={"operations": operations},
+            headers=_headers(write_token(ds, permissions=["at"])),
+        )
+        assert response.status_code == 200, response.text
+        assert await ds.get_label_column("data", new_table) == expected
+        if new_table != "docs":
+            assert await ds.get_label_column("data", "docs") is None
+        if expected is not None:
+            label = await ds.get_database("data").table_label(new_table)
+            assert label.source == "saved"
+            assert label.spec == expected
+    finally:
+        ds.close()
+
+    reopened = Datasette([data], internal=internal)
+    try:
+        await reopened.invoke_startup()
+        assert await reopened.get_label_column("data", new_table) == expected
+        if new_table != "docs":
+            assert await reopened.get_label_column("data", "docs") is None
+    finally:
+        reopened.close()
+
+
+async def test_failed_alter_table_does_not_change_saved_label(ds_write):
+    await ds_write.invoke_startup()
+    await ds_write.set_label_column("data", "docs", "title")
+    response = await ds_write.client.post(
+        "/data/docs/-/alter",
+        json={
+            "operations": [
+                {"op": "rename_column", "args": {"name": "title", "to": "headline"}},
+                {"op": "add_column", "args": {"name": "id", "type": "text"}},
+            ]
+        },
+        headers=_headers(write_token(ds_write, permissions=["at"])),
+    )
+    assert response.status_code == 400, response.text
+    assert await ds_write.get_label_column("data", "docs") == "title"
+    assert (await ds_write.get_database("data").table_label("docs")).spec == "title"

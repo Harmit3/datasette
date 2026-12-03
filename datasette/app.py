@@ -48,7 +48,7 @@ from .context_debug import build_context_debug, context_as_json
 from .csrf import CrossOriginProtectionMiddleware
 from .database import Database, QueryInterrupted, _schema_checks
 from .events import Event
-from .labels import LabelTemplateError, resolve_label
+from .labels import LabelTemplateError, TableLabel, parse_label_spec, resolve_label
 from .plugins import DEFAULT_PLUGINS, get_plugins, pm
 from .renderer import json_renderer
 from .resources import DatabaseResource, TableResource
@@ -1604,6 +1604,50 @@ class Datasette:
             [database, table, spec],
         )
         (await self._label_columns())[(database, table)] = spec
+
+    async def _rename_saved_label(
+        self, database: str, table: str, new_table: str, rename: dict[str, str]
+    ) -> None:
+        """Follow a successful schema rename in the saved label metadata."""
+        if not self.internal_db_created or (table == new_table and not rename):
+            return
+
+        def migrate(conn):
+            row = conn.execute(
+                "SELECT label_column FROM label_columns "
+                "WHERE database_name = ? AND resource_name = ?",
+                [database, table],
+            ).fetchone()
+            if row is None:
+                return False
+            saved = spec = row[0]
+            try:
+                parts = parse_label_spec(saved)
+                renamed = tuple(
+                    (kind, rename.get(value, value) if kind == "column" else value)
+                    for kind, value in parts
+                )
+                if renamed != parts:
+                    candidate = TableLabel(parts=renamed, source="saved").spec
+                    # Not every SQLite identifier is representable in a label.
+                    # Leave unrepresentable specs stale for normal fallback.
+                    if parse_label_spec(candidate) == renamed:
+                        spec = candidate
+            except LabelTemplateError:
+                # Stale labels must not block an already committed rename.
+                pass
+            if table == new_table and saved == spec:
+                return False
+            conn.execute(
+                "UPDATE OR REPLACE label_columns "
+                "SET resource_name = ?, label_column = ? "
+                "WHERE database_name = ? AND resource_name = ?",
+                [new_table, spec, database, table],
+            )
+            return True
+
+        if await self.get_internal_database().execute_write_fn(migrate):
+            self._saved_label_columns = None
 
     def capped_time_limit_ms(self, time_limit_ms):
         """

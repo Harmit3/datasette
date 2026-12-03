@@ -1738,6 +1738,16 @@ class TableAlterView(BaseView):
             # TODO: narrow to expected write errors so Datasette bugs surface as 500s
             return Response.error([str(e)], 400)
 
+        # Only migrate saved labels after the schema transaction succeeds.
+        rename = {
+            operation.args.name: operation.args.to
+            for operation in alter_request.operations
+            if operation.op == "rename_column"
+        }
+        await self.ds._rename_saved_label(
+            database_name, table_name, after_table_name, rename
+        )
+
         if m2m_dropped:
             await m2m_dropped_events(self.ds, request, db, m2m_dropped)
 
